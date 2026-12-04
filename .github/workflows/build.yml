@@ -539,6 +539,47 @@ jobs:
           cat SHA256SUMS.txt
           ls -lh
 
+      - name: Sign checksums and installer
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # SPR-549: install.sh і `sprintly update` довіряють SHA256SUMS.txt лише
+          # з валідним SSH-підписом ключем, зашитим у src/scripts/install.sh і
+          # src/src/Cli/Update.hs. Без секрету реліз НЕ публікуємо (fail closed):
+          # непідписаний реліз новий інсталятор однаково відмовиться ставити.
+          if [ -z "${RELEASE_SIGNING_KEY}" ]; then
+            echo "::error::secret RELEASE_SIGNING_KEY (OpenSSH ed25519 private key) is not set"
+            exit 1
+          fi
+          umask 077
+          key="${RUNNER_TEMP}/release-signing-key"
+          printf '%s\n' "${RELEASE_SIGNING_KEY}" > "$key"
+          trap 'rm -f "$key"' EXIT
+
+          cd dist
+          for f in SHA256SUMS.txt install.sh; do
+            rm -f "$f.sig"
+            ssh-keygen -Y sign -q -f "$key" -n sprintly-release "$f"
+          done
+
+          # Самоперевірка тими ключами, що поїдуть до користувачів: якщо секрет
+          # не відповідає зашитому ключу, реліз був би невстановлюваним.
+          signers="${RUNNER_TEMP}/allowed_signers"
+          sed -n "/^RELEASE_SIGNERS='/,/^'/p" ../src/scripts/install.sh \
+            | grep '^ssh-' \
+            | sed 's/^/release@sprintly.cloud namespaces="sprintly-release" /' > "$signers"
+          test -s "$signers" || { echo "::error::no RELEASE_SIGNERS in install.sh"; exit 1; }
+          while read -r _ _ type b64; do
+            grep -qF "$type $b64" ../src/src/Cli/Update.hs \
+              || { echo "::error::key $b64 from install.sh is missing in Cli/Update.hs"; exit 1; }
+          done < "$signers"
+          for f in SHA256SUMS.txt install.sh; do
+            ssh-keygen -Y verify -f "$signers" -I release@sprintly.cloud \
+              -n sprintly-release -s "$f.sig" < "$f"
+          done
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -563,3 +604,5 @@ jobs:
             dist/uninstall.sh
             dist/version
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
+            dist/install.sh.sig
