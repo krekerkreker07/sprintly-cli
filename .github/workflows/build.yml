@@ -448,6 +448,14 @@ jobs:
           cp src/scripts/install.sh   dist/install.sh
           cp src/scripts/uninstall.sh dist/uninstall.sh
           chmod +x dist/install.sh dist/uninstall.sh
+          # SPR-4718: Windows-інсталятори. Лише ASCII: Windows PowerShell 5.1
+          # читає файли без BOM як ANSI, а `irm | iex` спотикається об BOM.
+          for f in install.ps1 uninstall.ps1; do
+            if LC_ALL=C grep -nP '[^\x00-\x7F]' "src/scripts/$f"; then
+              echo "::error::scripts/$f must be ASCII-only"; exit 1
+            fi
+            cp "src/scripts/$f" "dist/$f"
+          done
 
       - name: Write version manifest
         shell: bash
@@ -481,7 +489,7 @@ jobs:
           trap 'rm -f "$key"' EXIT
 
           cd dist
-          for f in SHA256SUMS.txt install.sh; do
+          for f in SHA256SUMS.txt install.sh install.ps1; do
             rm -f "$f.sig"
             ssh-keygen -Y sign -q -f "$key" -n sprintly-release "$f"
           done
@@ -494,8 +502,10 @@ jobs:
           while read -r _ _ type b64; do
             grep -qF "$type $b64" ../src/src/Cli/Update.hs \
               || { echo "::error::key $b64 from install.sh is missing in Cli/Update.hs"; exit 1; }
+            grep -qF "'$type $b64'" ../src/scripts/install.ps1 \
+              || { echo "::error::key $b64 from install.sh is missing in scripts/install.ps1"; exit 1; }
           done < "$signers"
-          for f in SHA256SUMS.txt install.sh; do
+          for f in SHA256SUMS.txt install.sh install.ps1; do
             ssh-keygen -Y verify -f "$signers" -I release@sprintly.cloud \
               -n sprintly-release -s "$f.sig" < "$f"
           done
@@ -517,7 +527,100 @@ jobs:
             dist/sprintly-${{ env.VERSION }}-macos-x86_64
             dist/install.sh
             dist/uninstall.sh
+            dist/install.ps1
+            dist/uninstall.ps1
             dist/version
             dist/SHA256SUMS.txt
             dist/SHA256SUMS.txt.sig
             dist/install.sh.sig
+            dist/install.ps1.sig
+
+  # SPR-4718: образ для CI — ghcr.io/<owner>/sprintly-cli, multi-arch з тих
+  # самих статичних Linux-бінарників, що пішли в реліз. Лише після успішного
+  # релізу: інакше тег версії вказував би на інші бінарники, ніж реліз.
+  # latest і <major.minor> — лише для стабільних версій.
+  image:
+    name: Container image
+    needs: [prep, build, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.prep.outputs.version }}
+      IS_PRERELEASE: ${{ needs.prep.outputs.is_prerelease }}
+      BUILD_SHA: ${{ needs.prep.outputs.sha }}
+    steps:
+      - name: Download Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sprintly-*-linux-*
+          path: ctx
+          merge-multiple: true
+
+      - name: Prepare build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          git clone "${{ secrets.GITLAB_REPO_URL }}" src
+          git -C src checkout "${SOURCE_REF}"
+          cp src/docker/Dockerfile ctx/Dockerfile
+          for arch in amd64 arm64; do
+            mv "ctx/sprintly-${VERSION}-linux-${arch}" "ctx/sprintly-linux-${arch}"
+          done
+          ls -l ctx
+
+      - name: Compute tags
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags="${image}:${VERSION}"
+          if [ "${IS_PRERELEASE}" != "true" ]; then
+            tags="${tags},${image}:latest,${image}:${VERSION%.*}"
+          fi
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+          echo "Tags: ${tags}"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ctx
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.title=sprintly-cli
+            org.opencontainers.image.description=sprintly CLI for CI pipelines
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ env.BUILD_SHA }}
+            org.opencontainers.image.licenses=MIT
+
+      # QEMU потрібен лише тут: запустити arm64-образ на amd64-раннері.
+      - name: Smoke test
+        shell: bash
+        env:
+          IMAGE: ${{ steps.tags.outputs.image }}
+        run: |
+          set -euo pipefail
+          for platform in linux/amd64 linux/arm64; do
+            out=$(docker run --rm --platform "$platform" "${IMAGE}:${VERSION}" sprintly version)
+            echo "$platform: $out"
+            grep -qF "${VERSION}" <<<"$out" || { echo "::error::$platform image reports '$out'"; exit 1; }
+          done
+          docker run --rm "${IMAGE}:${VERSION}" sh -c 'test -s /etc/ssl/certs/ca-certificates.crt'
