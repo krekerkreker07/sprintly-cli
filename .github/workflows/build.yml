@@ -181,9 +181,10 @@ jobs:
         with:
           path: |
             ${{ steps.ghcup.outputs.dir }}/ghc/${{ env.GHC_VERSION }}
+            ${{ steps.ghcup.outputs.dir }}/cabal/${{ env.CABAL_VERSION }}
             ${{ steps.ghcup.outputs.dir }}/bin/*-${{ env.GHC_VERSION }}*
             ${{ steps.ghcup.outputs.dir }}/bin/cabal-${{ env.CABAL_VERSION }}*
-          key: ghc-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
+          key: ghc-v2-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
 
       - name: Setup GHC + cabal (native)
         id: setup
@@ -199,9 +200,10 @@ jobs:
         with:
           path: |
             ${{ steps.ghcup.outputs.dir }}/ghc/${{ env.GHC_VERSION }}
+            ${{ steps.ghcup.outputs.dir }}/cabal/${{ env.CABAL_VERSION }}
             ${{ steps.ghcup.outputs.dir }}/bin/*-${{ env.GHC_VERSION }}*
             ${{ steps.ghcup.outputs.dir }}/bin/cabal-${{ env.CABAL_VERSION }}*
-          key: ghc-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
+          key: ghc-v2-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
 
       - name: Cache cabal store (native)
         if: matrix.kind == 'native'
