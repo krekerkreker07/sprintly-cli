@@ -1,0 +1,523 @@
+name: build
+
+on:
+  schedule:
+    - cron: '17 4 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'GitLab git ref to build (SHA, tag, or branch)'
+        required: true
+        default: 'main'
+
+env:
+  SOURCE_REF: ${{ inputs.ref || 'main' }}
+  GHC_VERSION: '9.8.2'
+  CABAL_VERSION: '3.12.1.0'
+  COMMON_GHC_OPTS: '-O2 -split-sections -fexpose-all-unfoldings -fspecialise-aggressively'
+  GHC_MUSL_IMAGE: 'benz0li/ghc-musl:9.8.2'
+
+jobs:
+  prep:
+    name: prepare (read version, decide release)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.cabal.outputs.version }}
+      sha: ${{ steps.cabal.outputs.sha }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+    steps:
+      - name: Clone source from GitLab
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          git clone "${{ secrets.GITLAB_REPO_URL }}" .
+          git fetch --all --tags
+          git checkout "${SOURCE_REF}"
+
+      - name: Read cabal version + short SHA
+        id: cabal
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 -E '^version:' sprintlycli.cabal | awk '{print $2}')
+          SHA=$(git rev-parse --short=12 HEAD)
+          if [ -z "$VERSION" ]; then
+            echo "::error::could not read version from sprintlycli.cabal"
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "Cabal version: ${VERSION}"
+          echo "Build SHA: ${SHA}"
+
+      - name: Detect release channel + existing release
+        id: meta
+        shell: bash
+        env:
+          # GH_TOKEN потрібен для `gh release view` (read-only). Стандартний
+          # GITHUB_TOKEN runner-а має достатньо прав на public+private repos.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.cabal.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Конвенція проєкту (див. header workflow):
+          #   N.N.N   → stable,     tag <version>, latest=true
+          #   N.N.N.M → prerelease, tag <version> (PVP як є), latest=false
+          # Tag без `v`-префіксу — щоб збігався з cabal version байт-у-байт
+          # і з версією у назвах артефактів.
+          # Будь-яка інша форма — помилка (заборонено, аби випадково не
+          # зробити несумісну з cabal версію типу `0.2.0-rc`).
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            IS_PRE=true
+          elif [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            IS_PRE=false
+          else
+            echo "::error::Cabal version '$VERSION' must match N.N.N (stable) or N.N.N.M (prerelease)."
+            exit 1
+          fi
+          TAG="${VERSION}"
+          RELEASE_NAME="sprintly ${TAG}"
+          # Якщо release з таким tag уже опубліковано — skip publish; build
+          # все одно відбудеться (це дозволяє повторний прогін після фейлу
+          # одного таргета, не створюючи дубль-релізу).
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            SHOULD_RELEASE=false
+            echo "::notice::Release $TAG already exists — building artifacts only, no publish."
+          else
+            SHOULD_RELEASE=true
+            echo "::notice::Will publish $TAG (prerelease=$IS_PRE)."
+          fi
+          {
+            echo "tag=$TAG"
+            echo "is_prerelease=$IS_PRE"
+            echo "should_release=$SHOULD_RELEASE"
+            echo "release_name=$RELEASE_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prep
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-amd64
+            os: ubuntu-latest
+            kind: linux-static
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            kind: linux-static
+          - target: windows-amd64
+            os: windows-latest
+            kind: native
+            ext: .exe
+          - target: macos-arm64
+            os: macos-26
+            kind: native
+          # x86_64 macOS — нативно на Intel-раннері macos-15-intel (останній
+          # x86_64-образ GitHub, підтримка до серпня 2027). Раніше збирали через
+          # Rosetta на arm64-хості, але цей джоб стоїть у тій самій черзі, що й
+          # macos-arm64, і при нестачі arm64-потужностей GitHub його не бере
+          # («job was not acquired by Runner», SPR-4665). Rosetta-кроки нижче
+          # лишаємо як запасний варіант на час після зняття Intel-образів:
+          # повернення = `os: macos-15` + `kind: macos-rosetta`.
+          - target: macos-x86_64
+            os: macos-15-intel
+            kind: native
+
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prep.outputs.version }}
+      BUILD_SHA: ${{ needs.prep.outputs.sha }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+
+    steps:
+      - name: Clone source from GitLab
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          shopt -s dotglob nullglob
+          rm -rf ./* || true
+          git clone "${{ secrets.GITLAB_REPO_URL }}" .
+          git fetch --all --tags
+          git checkout "${SOURCE_REF}"
+          git log -1 --oneline
+
+      - name: Compute artifact name
+        id: name
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Уніфікований формат: sprintly-<version>-<target>[.exe]
+          name="sprintly-${VERSION}-${{ matrix.target }}${{ matrix.ext || '' }}"
+          echo "artifact=${name}" >> "$GITHUB_OUTPUT"
+          echo "Artifact: ${name}"
+
+      # ---- Native (Windows / macOS) toolchain ---------------------------------
+      - name: Locate ghcup (native)
+        id: ghcup
+        if: matrix.kind == 'native'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            dir='C:/ghcup'
+          else
+            dir="${GHCUP_INSTALL_BASE_PREFIX:-$HOME}/.ghcup"
+          fi
+          echo "dir=${dir}" >> "$GITHUB_OUTPUT"
+          echo "ghcup dir: ${dir}"
+
+      - name: Restore GHC toolchain cache (native)
+        id: ghc-cache
+        if: matrix.kind == 'native'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.ghcup.outputs.dir }}/ghc/${{ env.GHC_VERSION }}
+            ${{ steps.ghcup.outputs.dir }}/bin/*-${{ env.GHC_VERSION }}*
+            ${{ steps.ghcup.outputs.dir }}/bin/cabal-${{ env.CABAL_VERSION }}*
+          key: ghc-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
+
+      - name: Setup GHC + cabal (native)
+        id: setup
+        if: matrix.kind == 'native'
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: ${{ env.GHC_VERSION }}
+          cabal-version: ${{ env.CABAL_VERSION }}
+
+      - name: Save GHC toolchain cache (native)
+        if: matrix.kind == 'native' && steps.ghc-cache.outputs.cache-hit != 'true' && steps.setup.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.ghcup.outputs.dir }}/ghc/${{ env.GHC_VERSION }}
+            ${{ steps.ghcup.outputs.dir }}/bin/*-${{ env.GHC_VERSION }}*
+            ${{ steps.ghcup.outputs.dir }}/bin/cabal-${{ env.CABAL_VERSION }}*
+          key: ghc-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
+
+      - name: Cache cabal store (native)
+        if: matrix.kind == 'native'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.setup.outputs.cabal-store }}
+            dist-newstyle
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
+          restore-keys: |
+            cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-
+            cabal-${{ matrix.target }}-
+
+      - name: Build (native)
+        if: matrix.kind == 'native'
+        shell: bash
+        env:
+          ARTIFACT: ${{ steps.name.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          cabal update
+          SHA_OPT='-DBUILD_SHA="\"'"${BUILD_SHA}"'\""'
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            LD_GC_OPT='-optl-Wl,-dead_strip'
+          else
+            LD_GC_OPT='-optl-Wl,--gc-sections'
+          fi
+          cabal build exe:sprintly \
+            --ghc-options="${COMMON_GHC_OPTS}" \
+            --ghc-options="${LD_GC_OPT}" \
+            --ghc-options="${SHA_OPT}"
+          mkdir -p out
+          bin=$(cabal list-bin exe:sprintly)
+          cp "$bin" "out/${ARTIFACT}"
+          strip "out/${ARTIFACT}" || true
+          ls -lh out/
+          file "out/${ARTIFACT}" || true
+
+      - name: Restore ghcup toolchain cache (macos-rosetta)
+        if: matrix.kind == 'macos-rosetta'
+        id: ghcup-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ghcup
+          key: ghcup-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
+
+      - name: Install x86_64 toolchain via Rosetta
+        if: matrix.kind == 'macos-rosetta'
+        id: ghcup-install
+        shell: bash
+        run: |
+          set -euo pipefail
+          # macos-15 arm64 runners ship with Rosetta 2 pre-installed; ensure anyway
+          # (sudo: без нього softwareupdate мовчки не ставить Rosetta).
+          sudo softwareupdate --install-rosetta --agree-to-license 2>/dev/null || true
+          # Якщо кеш ~/.ghcup відновлено — пропускаємо `curl | sh`, який щоразу
+          # стягує і інсталяцію tarball-ів. Це найбільша економія для цього job-у.
+          if [ -x "$HOME/.ghcup/bin/ghc" ] && [ -x "$HOME/.ghcup/bin/cabal" ]; then
+            echo "ghcup toolchain restored from cache; skipping bootstrap"
+            arch -x86_64 "$HOME/.ghcup/bin/ghc" --version
+            arch -x86_64 "$HOME/.ghcup/bin/cabal" --version
+            exit 0
+          fi
+          # Install x86_64 GHC + cabal into ~/.ghcup. When run under Rosetta,
+          # ghcup downloads the darwin-x86_64 distribution.
+          arch -x86_64 /bin/bash <<EOF
+          set -eu
+          curl --proto '=https' --tlsv1.2 -sSf https://get-ghcup.haskell.org | \
+            BOOTSTRAP_HASKELL_NONINTERACTIVE=1 \
+            BOOTSTRAP_HASKELL_INSTALL_NO_STACK=1 \
+            BOOTSTRAP_HASKELL_INSTALL_HLS= \
+            BOOTSTRAP_HASKELL_GHC_VERSION=${GHC_VERSION} \
+            BOOTSTRAP_HASKELL_CABAL_VERSION=${CABAL_VERSION} \
+            BOOTSTRAP_HASKELL_ADJUST_BASHRC= \
+            sh
+          export PATH="\$HOME/.ghcup/bin:\$PATH"
+          ghc --version
+          cabal --version
+          EOF
+
+      - name: Save ghcup toolchain cache (macos-rosetta)
+        if: matrix.kind == 'macos-rosetta' && steps.ghcup-cache.outputs.cache-hit != 'true' && steps.ghcup-install.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ghcup
+          key: ghcup-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
+
+      - name: Restore cabal store cache (macos-rosetta)
+        if: matrix.kind == 'macos-rosetta'
+        id: cabal-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cabal/store
+            ~/.cabal/packages
+            dist-newstyle
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
+          restore-keys: |
+            cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-
+            cabal-${{ matrix.target }}-
+
+      - name: Build (macos-rosetta)
+        if: matrix.kind == 'macos-rosetta'
+        id: build-rosetta
+        shell: bash
+        env:
+          ARTIFACT: ${{ steps.name.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          arch -x86_64 /bin/bash <<'EOF'
+          set -eu
+          export PATH="$HOME/.ghcup/bin:$PATH"
+          cabal update
+          SHA_OPT="-DBUILD_SHA=\"\\\"${BUILD_SHA}\\\"\""
+          LD_GC_OPT="-optl-Wl,-dead_strip"
+          cabal build exe:sprintly \
+            --ghc-options="${COMMON_GHC_OPTS}" \
+            --ghc-options="${LD_GC_OPT}" \
+            --ghc-options="${SHA_OPT}"
+          bin=$(cabal list-bin exe:sprintly)
+          cp "$bin" "out/${ARTIFACT}"
+          strip "out/${ARTIFACT}" || true
+          EOF
+          ls -lh out/
+          file "out/${ARTIFACT}" || true
+
+      - name: Save cabal store cache (macos-rosetta)
+        if: matrix.kind == 'macos-rosetta' && always() && steps.cabal-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cabal/store
+            ~/.cabal/packages
+            dist-newstyle
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
+
+      - name: Ad-hoc codesign (macOS)
+        if: (matrix.kind == 'native' && startsWith(matrix.target, 'macos')) || matrix.kind == 'macos-rosetta'
+        shell: bash
+        env:
+          ARTIFACT: ${{ steps.name.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          codesign --force --options=runtime --sign - "out/${ARTIFACT}"
+          codesign --verify --strict --verbose=2 "out/${ARTIFACT}"
+          codesign --display --verbose=2 "out/${ARTIFACT}" 2>&1 | head -20
+
+      - name: Check minimum macOS version
+        if: (matrix.kind == 'native' && startsWith(matrix.target, 'macos')) || matrix.kind == 'macos-rosetta'
+        shell: bash
+        env:
+          ARTIFACT: ${{ steps.name.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          minos=$(otool -l "out/${ARTIFACT}" | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')
+          echo "minos=${minos} (expected ${MACOSX_DEPLOYMENT_TARGET})"
+          if [ "${minos}" != "${MACOSX_DEPLOYMENT_TARGET}" ]; then
+            echo "::error::binary minos ${minos} != MACOSX_DEPLOYMENT_TARGET ${MACOSX_DEPLOYMENT_TARGET}"
+            exit 1
+          fi
+
+      # ---- Linux static (musl, via docker run on the host) --------------------
+      - name: Cache cabal store (linux-static)
+        if: matrix.kind == 'linux-static'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.cache/cabal-store
+            ${{ github.workspace }}/.cache/cabal-packages
+            ${{ github.workspace }}/dist-newstyle
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
+          restore-keys: |
+            cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-
+            cabal-${{ matrix.target }}-
+
+      - name: Build (linux-static via docker)
+        if: matrix.kind == 'linux-static'
+        shell: bash
+        env:
+          ARTIFACT: ${{ steps.name.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/cabal-store .cache/cabal-packages out
+          docker run --rm \
+            -e BUILD_SHA="${BUILD_SHA}" \
+            -e COMMON_GHC_OPTS="${COMMON_GHC_OPTS}" \
+            -e ARTIFACT="${ARTIFACT}" \
+            -v "${PWD}:/work" -w /work \
+            -v "${PWD}/.cache/cabal-store:/root/.cabal/store" \
+            -v "${PWD}/.cache/cabal-packages:/root/.cabal/packages" \
+            "${GHC_MUSL_IMAGE}" \
+            sh -eu -c '
+              cabal update
+              SHA_OPT="-DBUILD_SHA=\"\\\"${BUILD_SHA}\\\"\""
+              # GNU ld у musl-образі підтримує --gc-sections; разом з
+              # -split-sections у COMMON_GHC_OPTS це викидає мертві секції.
+              LD_GC_OPT="-optl-Wl,--gc-sections"
+              cabal build exe:sprintly \
+                --enable-executable-static \
+                --ghc-options="${COMMON_GHC_OPTS}" \
+                --ghc-options="${LD_GC_OPT}" \
+                --ghc-options="${SHA_OPT}"
+              cp "$(cabal list-bin exe:sprintly)" "/work/out/${ARTIFACT}"
+              # -R .comment / -R .note: викидаємо ідентифікатори ld + build-id;
+              # для CLI з публічним релізом ці секції безкорисні.
+              strip --strip-all -R .comment -R .note "/work/out/${ARTIFACT}"
+            '
+          ls -lh out/
+          file "out/${ARTIFACT}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: out/${{ steps.name.outputs.artifact }}
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'schedule' && 1 || 14 }}
+
+  release:
+    name: GitHub Release
+    needs: [prep, build]
+    if: github.event_name == 'workflow_dispatch' && needs.prep.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prep.outputs.version }}
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Fetch installer scripts from GitLab
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          git clone "${{ secrets.GITLAB_REPO_URL }}" src
+          git -C src fetch --all --tags
+          git -C src checkout "${SOURCE_REF}"
+          cp src/scripts/install.sh   dist/install.sh
+          cp src/scripts/uninstall.sh dist/uninstall.sh
+          chmod +x dist/install.sh dist/uninstall.sh
+
+      - name: Write version manifest
+        shell: bash
+        env:
+          VERSION: ${{ needs.prep.outputs.version }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "${VERSION}" > dist/version
+          cat dist/version
+
+      - name: Compute checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Sign checksums and installer
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY}" ]; then
+            echo "::error::secret RELEASE_SIGNING_KEY (OpenSSH ed25519 private key) is not set"
+            exit 1
+          fi
+          umask 077
+          key="${RUNNER_TEMP}/release-signing-key"
+          printf '%s\n' "${RELEASE_SIGNING_KEY}" > "$key"
+          trap 'rm -f "$key"' EXIT
+
+          cd dist
+          for f in SHA256SUMS.txt install.sh; do
+            rm -f "$f.sig"
+            ssh-keygen -Y sign -q -f "$key" -n sprintly-release "$f"
+          done
+
+          signers="${RUNNER_TEMP}/allowed_signers"
+          sed -n "/^RELEASE_SIGNERS='/,/^'/p" ../src/scripts/install.sh \
+            | grep '^ssh-' \
+            | sed 's/^/release@sprintly.cloud namespaces="sprintly-release" /' > "$signers"
+          test -s "$signers" || { echo "::error::no RELEASE_SIGNERS in install.sh"; exit 1; }
+          while read -r _ _ type b64; do
+            grep -qF "$type $b64" ../src/src/Cli/Update.hs \
+              || { echo "::error::key $b64 from install.sh is missing in Cli/Update.hs"; exit 1; }
+          done < "$signers"
+          for f in SHA256SUMS.txt install.sh; do
+            ssh-keygen -Y verify -f "$signers" -I release@sprintly.cloud \
+              -n sprintly-release -s "$f.sig" < "$f"
+          done
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prep.outputs.tag }}
+          name: ${{ needs.prep.outputs.release_name }}
+          prerelease: ${{ needs.prep.outputs.is_prerelease }}
+          make_latest: ${{ needs.prep.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/sprintly-${{ env.VERSION }}-linux-amd64
+            dist/sprintly-${{ env.VERSION }}-linux-arm64
+            dist/sprintly-${{ env.VERSION }}-windows-amd64.exe
+            dist/sprintly-${{ env.VERSION }}-macos-arm64
+            dist/sprintly-${{ env.VERSION }}-macos-x86_64
+            dist/install.sh
+            dist/uninstall.sh
+            dist/version
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
+            dist/install.sh.sig
