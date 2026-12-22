@@ -44,6 +44,14 @@
 name: build
 
 on:
+  # schedule — прогрів кешів (і заразом канарка образів раннерів). GitHub
+  # викидає кеш, до якого 7 днів не зверталися, а релізи бувають рідше, тож
+  # без прогріву кожен реліз стартує з нуля: GHC ставиться 5–12 хв, залежності
+  # збираються ще 5–10. Пн і чт — найбільший проміжок 4 дні. Реліз зі schedule
+  # не публікується (див. job release). У публічному репо GitHub сам вимикає
+  # schedule після 60 днів без комітів — тоді прийде лист, увімкнути кнопкою.
+  schedule:
+    - cron: '17 4 * * 1,4'
   workflow_dispatch:
     inputs:
       ref:
@@ -52,6 +60,8 @@ on:
         default: 'main'
 
 env:
+  # На schedule inputs порожні — тоді збираємо main.
+  SOURCE_REF: ${{ inputs.ref || 'main' }}
   GHC_VERSION: '9.8.2'
   CABAL_VERSION: '3.12.1.0'
   # -split-sections розкладає кожну функцію в окрему ELF/Mach-O секцію, після
@@ -87,7 +97,7 @@ jobs:
           git config --global --add safe.directory '*'
           git clone "${{ secrets.GITLAB_REPO_URL }}" .
           git fetch --all --tags
-          git checkout "${{ inputs.ref }}"
+          git checkout "${SOURCE_REF}"
 
       - name: Read cabal version + short SHA
         id: cabal
@@ -201,7 +211,7 @@ jobs:
           rm -rf ./* || true
           git clone "${{ secrets.GITLAB_REPO_URL }}" .
           git fetch --all --tags
-          git checkout "${{ inputs.ref }}"
+          git checkout "${SOURCE_REF}"
           git log -1 --oneline
 
       - name: Compute artifact name
@@ -215,6 +225,39 @@ jobs:
           echo "Artifact: ${name}"
 
       # ---- Native (Windows / macOS) toolchain ---------------------------------
+      # Кеш тулчейну: haskell-actions/setup щоразу ставив GHC через ghcup —
+      # 3–4 хв на Windows, 5 хв на macos-15, до 12 хв на macos-15-intel; це
+      # більша частина часу macOS-джобів. Кешуємо лише потрібну версію
+      # (ghc/<ver> + версійовані бінарники/лінки в bin), а не весь ghcup: в
+      # образі там лежить ще й передвстановлений GHC на кілька ГБ.
+      # Відновлений GHC action бачить сам: перед інсталяцією він робить
+      # `ghcup set ghc <ver>`, і якщо версія на місці — лише додає її в PATH.
+      # Restore і save — окремі кроки, save одразу після setup (а не в post
+      # step): падіння збірки не повинно забирати вже готовий тулчейн.
+      - name: Locate ghcup (native)
+        id: ghcup
+        if: matrix.kind == 'native'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            dir='C:/ghcup'
+          else
+            dir="${GHCUP_INSTALL_BASE_PREFIX:-$HOME}/.ghcup"
+          fi
+          echo "dir=${dir}" >> "$GITHUB_OUTPUT"
+          echo "ghcup dir: ${dir}"
+
+      - name: Restore GHC toolchain cache (native)
+        id: ghc-cache
+        if: matrix.kind == 'native'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.ghcup.outputs.dir }}/ghc/${{ env.GHC_VERSION }}
+            ${{ steps.ghcup.outputs.dir }}/bin/*-${{ env.GHC_VERSION }}*
+            ${{ steps.ghcup.outputs.dir }}/bin/cabal-${{ env.CABAL_VERSION }}*
+          key: ghc-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
+
       - name: Setup GHC + cabal (native)
         id: setup
         if: matrix.kind == 'native'
@@ -222,6 +265,16 @@ jobs:
         with:
           ghc-version: ${{ env.GHC_VERSION }}
           cabal-version: ${{ env.CABAL_VERSION }}
+
+      - name: Save GHC toolchain cache (native)
+        if: matrix.kind == 'native' && steps.ghc-cache.outputs.cache-hit != 'true' && steps.setup.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.ghcup.outputs.dir }}/ghc/${{ env.GHC_VERSION }}
+            ${{ steps.ghcup.outputs.dir }}/bin/*-${{ env.GHC_VERSION }}*
+            ${{ steps.ghcup.outputs.dir }}/bin/cabal-${{ env.CABAL_VERSION }}*
+          key: ghc-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
 
       # NB: на Windows cabal store НЕ у ~/.cabal/store, а у шляху, який
       # haskell-actions/setup віддає через outputs.cabal-store (зазвичай C:\sr).
@@ -480,14 +533,15 @@ jobs:
           name: ${{ steps.name.outputs.artifact }}
           path: out/${{ steps.name.outputs.artifact }}
           if-no-files-found: error
-          retention-days: 14
+          retention-days: ${{ github.event_name == 'schedule' && 1 || 14 }}
 
   release:
     name: GitHub Release
     needs: [prep, build]
     # Реліз публікуємо лише якщо prep вирішив, що це нова версія. Інакше
     # job просто скіпається (артефакти вже завантажені у попередніх job-ах).
-    if: needs.prep.outputs.should_release == 'true'
+    # Зі schedule (прогрів кешів) — ніколи: реліз запускає лише GitLab CI.
+    if: github.event_name == 'workflow_dispatch' && needs.prep.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -512,7 +566,7 @@ jobs:
           git config --global --add safe.directory '*'
           git clone "${{ secrets.GITLAB_REPO_URL }}" src
           git -C src fetch --all --tags
-          git -C src checkout "${{ inputs.ref }}"
+          git -C src checkout "${SOURCE_REF}"
           cp src/scripts/install.sh   dist/install.sh
           cp src/scripts/uninstall.sh dist/uninstall.sh
           chmod +x dist/install.sh dist/uninstall.sh
