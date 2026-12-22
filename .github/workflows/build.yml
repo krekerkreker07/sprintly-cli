@@ -1,55 +1,6 @@
-# Build sprintly binaries on GitHub Actions.
-#
-# Source of truth for the code is GitLab. This workflow lives in a separate
-# GitHub repo containing ONLY this file — code is never mirrored.
-# On each run we git-clone from GitLab, build all 5 targets in parallel,
-# and (optionally) publish a GitHub Release.
-#
-# Required GitHub Secrets in the CI proxy repo:
-#   GITLAB_REPO_URL   — e.g. https://gitlab.com/<user>/sprintly.git
-#                       (for private repos: https://oauth2:<TOKEN>@gitlab.com/...
-#                       or https://<deploy-token-username>:<token>@gitlab.com/...)
-#
-# Trigger from GitLab CI:
-#   POST /repos/<owner>/<repo>/actions/workflows/build.yml/dispatches
-#     body: {"ref":"main","inputs":{"ref":"<SHA-or-tag>"}}
-#
-# Versioning + release logic (повністю автоматичні; обидві базуються на
-# `version:` полі у sprintlycli.cabal):
-#   • 3 components (e.g. `0.2.0`)   → stable release, GitHub tag `0.2.0`,
-#       marked as the repo's latest release.
-#   • 4 components (e.g. `0.2.0.1`) → prerelease, GitHub tag `0.2.0.1` (PVP
-#       форма як є, без мапінгу у SemVer `-rc.N`), позначається prerelease,
-#       latest НЕ чіпає.
-#   • Git tag збігається з cabal version байт-у-байт (без `v`-префіксу) — це
-#     спрощує співставлення артефактів `sprintly-<VER>-<platform>` з тегом.
-#   • Cabal не дозволяє літерних суфіксів (`-rc`, `-SNAPSHOT`) у `version:`
-#     через PVP, тому prerelease маркуємо суто 4-м числовим компонентом.
-#   • Якщо GitHub release з обчисленим тегом уже існує — workflow ТІЛЬКИ
-#     збирає артефакти й не публікує нічого. Це робить безпечним повторний
-#     прогін після фейлу одного таргета, і єдиним тригером нового релізу
-#     стає бамп `version:` у cabal.
-#
-# CI зашиває cabal version у назви артефактів (`sprintly-<VER>-<platform>`)
-# і у бінарник через -DBUILD_SHA="<short-sha>" (команда `sprintly version`
-# друкує обидва).
-#
-# Architecture note: Linux jobs run on the GitHub-hosted host (ubuntu-*) WITHOUT
-# a `container:` block, then `docker run` the benz0li/ghc-musl image only for
-# the cabal-build step. This is required because JavaScript actions like
-# actions/cache do not work inside Alpine arm64 containers (GitHub does not
-# ship arm64-musl node). With this layout actions/cache runs on the glibc host
-# and we bind-mount the cabal store into the build container.
-
 name: build
 
 on:
-  # schedule — прогрів кешів (і заразом канарка образів раннерів). GitHub
-  # викидає кеш, до якого 7 днів не зверталися, а релізи бувають рідше, тож
-  # без прогріву кожен реліз стартує з нуля: GHC ставиться 5–12 хв, залежності
-  # збираються ще 5–10. Пн і чт — найбільший проміжок 4 дні. Реліз зі schedule
-  # не публікується (див. job release). У публічному репо GitHub сам вимикає
-  # schedule після 60 днів без комітів — тоді прийде лист, увімкнути кнопкою.
   schedule:
     - cron: '17 4 * * 1,4'
   workflow_dispatch:
@@ -60,25 +11,13 @@ on:
         default: 'main'
 
 env:
-  # На schedule inputs порожні — тоді збираємо main.
   SOURCE_REF: ${{ inputs.ref || 'main' }}
   GHC_VERSION: '9.8.2'
   CABAL_VERSION: '3.12.1.0'
-  # -split-sections розкладає кожну функцію в окрему ELF/Mach-O секцію, після
-  # чого linker з --gc-sections (Linux/Windows) або -dead_strip (macOS) викидає
-  # мертві секції. Самого -split-sections недостатньо — потрібен пара з GC-flag,
-  # який додається per-platform у відповідному build-step нижче.
-  # -fexpose-all-unfoldings + -fspecialise-aggressively на цьому стеку
-  # парадоксально ЗМЕНШУЮТЬ розмір бінарника: aggressive inlining дозволяє
-  # GHC викинути функції, що мають єдиний (тепер inlined) call-site, тому
-  # подальший linker dead-strip має більше мертвого коду на викидання.
-  # Замір 2026-06-21 (macOS arm64): без цих прапорів бінарник зростає на ~8 МБ.
   COMMON_GHC_OPTS: '-O2 -split-sections -fexpose-all-unfoldings -fspecialise-aggressively'
   GHC_MUSL_IMAGE: 'benz0li/ghc-musl:9.8.2'
 
 jobs:
-  # Окремий job, щоб усі білди читали ту саму версію й ту саму перевірку
-  # тег↔cabal проходили один раз. matrix job-и беруть value через `needs.prep`.
   prep:
     name: prepare (read version, decide release)
     runs-on: ubuntu-latest
@@ -176,15 +115,6 @@ jobs:
             os: windows-latest
             kind: native
             ext: .exe
-          # macos-14 GitHub зняв з обслуговування (листопад 2026): джоб падає за
-          # 1 с з «The configuration 'macos-14-arm64-us-default' is not
-          # supported». Мітку тримаємо явною, не macos-latest — щоб переїзд на
-          # нову macOS був свідомим бампом, а не тихою зміною SDK/Xcode.
-          # 2026-12-22: на macos-15 arm64 GitHub перестав видавати раннери
-          # («not acquired… capacity constraints», job знімається за 15 хв) —
-          # потужності переведено на macos-26 (він же macos-latest з червня
-          # 2026). Мінімальну версію macOS бінарника тримає
-          # MACOSX_DEPLOYMENT_TARGET нижче, а не версія образу.
           - target: macos-arm64
             os: macos-26
             kind: native
@@ -205,9 +135,6 @@ jobs:
     env:
       VERSION: ${{ needs.prep.outputs.version }}
       BUILD_SHA: ${{ needs.prep.outputs.sha }}
-      # Без цього clang/ld пишуть у бінарник minos = версія SDK образу: збірка
-      # на macos-26 не запустилась би на macOS 15. 15.0 — те саме, що давали
-      # релізи до 0.3.4 включно (збирались на macos-15). Linux/Windows ігнорують.
       MACOSX_DEPLOYMENT_TARGET: '15.0'
 
     steps:
@@ -234,15 +161,6 @@ jobs:
           echo "Artifact: ${name}"
 
       # ---- Native (Windows / macOS) toolchain ---------------------------------
-      # Кеш тулчейну: haskell-actions/setup щоразу ставив GHC через ghcup —
-      # 3–4 хв на Windows, 5 хв на macos-15, до 12 хв на macos-15-intel; це
-      # більша частина часу macOS-джобів. Кешуємо лише потрібну версію
-      # (ghc/<ver> + версійовані бінарники/лінки в bin), а не весь ghcup: в
-      # образі там лежить ще й передвстановлений GHC на кілька ГБ.
-      # Відновлений GHC action бачить сам: перед інсталяцією він робить
-      # `ghcup set ghc <ver>`, і якщо версія на місці — лише додає її в PATH.
-      # Restore і save — окремі кроки, save одразу після setup (а не в post
-      # step): падіння збірки не повинно забирати вже готовий тулчейн.
       - name: Locate ghcup (native)
         id: ghcup
         if: matrix.kind == 'native'
@@ -285,11 +203,6 @@ jobs:
             ${{ steps.ghcup.outputs.dir }}/bin/cabal-${{ env.CABAL_VERSION }}*
           key: ghc-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}
 
-      # NB: на Windows cabal store НЕ у ~/.cabal/store, а у шляху, який
-      # haskell-actions/setup віддає через outputs.cabal-store (зазвичай C:\sr).
-      # Тому кешуємо саме цей шлях, інакше Windows-білд щоразу перекомпілює
-      # всі залежності з нуля. У ключ додаємо версії GHC/Cabal — щоб бамп
-      # тулчейну не дав broken cache hit.
       - name: Cache cabal store (native)
         if: matrix.kind == 'native'
         uses: actions/cache@v4
@@ -297,7 +210,7 @@ jobs:
           path: |
             ${{ steps.setup.outputs.cabal-store }}
             dist-newstyle
-          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal') }}
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-
             cabal-${{ matrix.target }}-
@@ -310,15 +223,7 @@ jobs:
         run: |
           set -euo pipefail
           cabal update
-          # -DBUILD_SHA вшиває коротке SHA у бінарник; читається у Cli.Commands.
-          # Cabal shell-tokenize-ить value --ghc-options і стрипить ОДИН рівень
-          # лапок; щоб GHC побачив `-DBUILD_SHA="abc"` (з лапками), треба двічі
-          # ескейпнути: external `"..."` для cabal-парсера + internal `\"..\"`
-          # для CPP. Перевірено емпірично — без подвійного ескейпу макрос
-          # розгортається без лапок і компіляція падає на parse error.
           SHA_OPT='-DBUILD_SHA="\"'"${BUILD_SHA}"'\""'
-          # Linker GC: на macOS ld64 розуміє лише -dead_strip; на Windows
-          # mingw-ld та lld підтримують GNU-style --gc-sections.
           if [[ "$RUNNER_OS" == "macOS" ]]; then
             LD_GC_OPT='-optl-Wl,-dead_strip'
           else
@@ -335,14 +240,6 @@ jobs:
           ls -lh out/
           file "out/${ARTIFACT}" || true
 
-      # ---- macOS Intel via Rosetta 2 on macos-15 (Apple Silicon) host --------
-      # Зараз НЕ використовується (x86_64 збирається нативно, див. matrix).
-      # Кеш-стратегія: ОКРЕМИЙ restore і save для ~/.ghcup, щоб збереження
-      # відбувалося ОДРАЗУ після успішного bootstrap, а не як post-step
-      # цілого job-у. Інакше будь-який фейл build-кроку → cache.save не
-      # викликається → наступний прогін знову платить 15 хв за bootstrap.
-      # Це самозакріплюваний фейл-стан: коли кеш найпотрібніший (відлагодження),
-      # його якраз і нема. Розділений restore+save цей цикл розриває.
       - name: Restore ghcup toolchain cache (macos-rosetta)
         if: matrix.kind == 'macos-rosetta'
         id: ghcup-cache
@@ -385,11 +282,6 @@ jobs:
           cabal --version
           EOF
 
-      # Зберігаємо кеш ghcup ОДРАЗУ, не post-step. Дві умови:
-      #   1) cache-hit != 'true' — нема сенсу save при відновленому кеші
-      #      (key уже зайнятий, save став би no-op з warning'ом);
-      #   2) install.outcome == 'success' — щоб не зберегти напіврозпакований
-      #      ghcup, якщо bootstrap впав посередині (напр. мережа).
       - name: Save ghcup toolchain cache (macos-rosetta)
         if: matrix.kind == 'macos-rosetta' && steps.ghcup-cache.outputs.cache-hit != 'true' && steps.ghcup-install.outcome == 'success'
         uses: actions/cache/save@v4
@@ -406,7 +298,7 @@ jobs:
             ~/.cabal/store
             ~/.cabal/packages
             dist-newstyle
-          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal') }}
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-
             cabal-${{ matrix.target }}-
@@ -420,20 +312,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          # Quoted heredoc (`<<'EOF'`) забороняє host-shell expansion. Усі
-          # змінні (BUILD_SHA, COMMON_GHC_OPTS, ARTIFACT) читаються з env
-          # ВНУТРІШНІМ bash-ом — це уникає подвійного escape lapok через
-          # два рівні shell-парсингу (host → arch-x86_64 bash), на якому
-          # раніше -DBUILD_SHA розгортався без лапок і ламав CPP.
           arch -x86_64 /bin/bash <<'EOF'
           set -eu
           export PATH="$HOME/.ghcup/bin:$PATH"
           cabal update
-          # Один рівень escape: `\"` всередині "..."-string дає буквальну `"`,
-          # після cabal-stripping одного рівня лапок GHC побачить
-          # `-DBUILD_SHA="<sha>"` — рядковий літерал, як треба CPP.
           SHA_OPT="-DBUILD_SHA=\"\\\"${BUILD_SHA}\\\"\""
-          # macOS ld64 → -dead_strip (аналог --gc-sections для Mach-O).
           LD_GC_OPT="-optl-Wl,-dead_strip"
           cabal build exe:sprintly \
             --ghc-options="${COMMON_GHC_OPTS}" \
@@ -446,10 +329,6 @@ jobs:
           ls -lh out/
           file "out/${ARTIFACT}" || true
 
-      # Зберігаємо cabal-store навіть якщо build впав — store coherent на рівні
-      # окремих packages (кожна або повністю встановлена, або відсутня), тому
-      # часткова збірка корисна для наступного прогону. Умова `always()`
-      # перебиває default skip-on-prior-failure.
       - name: Save cabal store cache (macos-rosetta)
         if: matrix.kind == 'macos-rosetta' && always() && steps.cabal-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -458,18 +337,8 @@ jobs:
             ~/.cabal/store
             ~/.cabal/packages
             dist-newstyle
-          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal') }}
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
 
-      # ---- Ad-hoc codesign for macOS (native arm64/x86_64 + Rosetta fallback) -
-      # Без підпису macOS відмовляється запускати скачаний бінарник з
-      # "killed: 9" / "is damaged" (особливо на Apple Silicon). Ad-hoc підпис
-      # (-s -) не вимагає AppleID акаунту, але дає бінарнику валідний embedded
-      # signature, після чого Gatekeeper хоча б показує нормальний діалог
-      # замість "damaged". Для файлів з Safari користувачу все одно треба
-      # один раз `xattr -d com.apple.quarantine ./sprintly` — це обходиться
-      # тільки через notarization з Apple Developer ID ($99/рік).
-      # --options=runtime (hardened runtime) додаємо одразу: якщо колись
-      # додамо notarization, hardened runtime для неї обов'язковий.
       - name: Ad-hoc codesign (macOS)
         if: (matrix.kind == 'native' && startsWith(matrix.target, 'macos')) || matrix.kind == 'macos-rosetta'
         shell: bash
@@ -488,8 +357,6 @@ jobs:
           ARTIFACT: ${{ steps.name.outputs.artifact }}
         run: |
           set -euo pipefail
-          # minos з LC_BUILD_VERSION: якщо образ підніметься, а змінна загубиться,
-          # реліз тихо перестав би запускатися на старіших macOS — ловимо тут.
           minos=$(otool -l "out/${ARTIFACT}" | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')
           echo "minos=${minos} (expected ${MACOSX_DEPLOYMENT_TARGET})"
           if [ "${minos}" != "${MACOSX_DEPLOYMENT_TARGET}" ]; then
@@ -506,7 +373,7 @@ jobs:
             ${{ github.workspace }}/.cache/cabal-store
             ${{ github.workspace }}/.cache/cabal-packages
             ${{ github.workspace }}/dist-newstyle
-          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal') }}
+          key: cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-${{ hashFiles('sprintlycli.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ matrix.target }}-ghc${{ env.GHC_VERSION }}-cabal${{ env.CABAL_VERSION }}-
             cabal-${{ matrix.target }}-
@@ -519,12 +386,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .cache/cabal-store .cache/cabal-packages out
-          # benz0li image is multi-arch; docker pulls the right variant for the
-          # host's architecture (ubuntu-latest=amd64, ubuntu-24.04-arm=arm64).
-          # COMMON_GHC_OPTS, BUILD_SHA, ARTIFACT передаємо у контейнер через -e.
-          # SHA_OPT збираємо ВСЕРЕДИНІ контейнера: cabal стрипить один рівень
-          # лапок з --ghc-options value, тому треба `"\"abc\""` щоб GHC побачив
-          # `BUILD_SHA="abc"` як рядковий літерал.
           docker run --rm \
             -e BUILD_SHA="${BUILD_SHA}" \
             -e COMMON_GHC_OPTS="${COMMON_GHC_OPTS}" \
@@ -563,9 +424,6 @@ jobs:
   release:
     name: GitHub Release
     needs: [prep, build]
-    # Реліз публікуємо лише якщо prep вирішив, що це нова версія. Інакше
-    # job просто скіпається (артефакти вже завантажені у попередніх job-ах).
-    # Зі schedule (прогрів кешів) — ніколи: реліз запускає лише GitLab CI.
     if: github.event_name == 'workflow_dispatch' && needs.prep.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -583,11 +441,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Клонуємо у tmp, не у dist/, щоб не зачепити вже завантажені артефакти.
-          # `git clone --branch` приймає лише імена бранчів/тегів — не SHA, тому
-          # робимо повний clone і потім checkout того самого `inputs.ref`, що й
-          # решта джобів (prep, build). Інакше workflow_dispatch із SHA падає
-          # на `Remote branch <sha> not found in upstream origin`.
           git config --global --add safe.directory '*'
           git clone "${{ secrets.GITLAB_REPO_URL }}" src
           git -C src fetch --all --tags
@@ -602,18 +455,12 @@ jobs:
           VERSION: ${{ needs.prep.outputs.version }}
         run: |
           set -euo pipefail
-          # plain-text ассет для ендпоінту GET /latest/version проксі-хосту:
-          # get.sprintly.cloud стрімить releases/latest/download/version. Через
-          # latest-флаг GitHub (make_latest нижче) цей файл завжди = останній
-          # СТАБІЛЬНИЙ реліз, що збігається з default-ом resolve_version у install.sh.
           printf '%s\n' "${VERSION}" > dist/version
           cat dist/version
 
       - name: Compute checksums
         run: |
           cd dist
-          # install.sh / uninstall.sh / version теж потрапляють у SHA256SUMS.txt —
-          # корисно для аудиту, навіть якщо звичайний користувач тягне їх через curl|sh.
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
@@ -624,10 +471,6 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          # SPR-549: install.sh і `sprintly update` довіряють SHA256SUMS.txt лише
-          # з валідним SSH-підписом ключем, зашитим у src/scripts/install.sh і
-          # src/src/Cli/Update.hs. Без секрету реліз НЕ публікуємо (fail closed):
-          # непідписаний реліз новий інсталятор однаково відмовиться ставити.
           if [ -z "${RELEASE_SIGNING_KEY}" ]; then
             echo "::error::secret RELEASE_SIGNING_KEY (OpenSSH ed25519 private key) is not set"
             exit 1
@@ -643,8 +486,6 @@ jobs:
             ssh-keygen -Y sign -q -f "$key" -n sprintly-release "$f"
           done
 
-          # Самоперевірка тими ключами, що поїдуть до користувачів: якщо секрет
-          # не відповідає зашитому ключу, реліз був би невстановлюваним.
           signers="${RUNNER_TEMP}/allowed_signers"
           sed -n "/^RELEASE_SIGNERS='/,/^'/p" ../src/scripts/install.sh \
             | grep '^ssh-' \
@@ -664,11 +505,6 @@ jobs:
         with:
           tag_name: ${{ needs.prep.outputs.tag }}
           name: ${{ needs.prep.outputs.release_name }}
-          # prerelease=true для 4-component cabal version (N.N.N.M).
-          # make_latest виставляємо ЯВНО протилежним: stable → latest=true,
-          # prerelease → latest=false. Без явного make_latest GitHub може
-          # автоматично підняти release у latest за semver, що для prerelease
-          # було б некоректно.
           prerelease: ${{ needs.prep.outputs.is_prerelease }}
           make_latest: ${{ needs.prep.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: false
