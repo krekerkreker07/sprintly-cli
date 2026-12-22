@@ -180,8 +180,13 @@ jobs:
           # 1 с з «The configuration 'macos-14-arm64-us-default' is not
           # supported». Мітку тримаємо явною, не macos-latest — щоб переїзд на
           # нову macOS був свідомим бампом, а не тихою зміною SDK/Xcode.
+          # 2026-12-22: на macos-15 arm64 GitHub перестав видавати раннери
+          # («not acquired… capacity constraints», job знімається за 15 хв) —
+          # потужності переведено на macos-26 (він же macos-latest з червня
+          # 2026). Мінімальну версію macOS бінарника тримає
+          # MACOSX_DEPLOYMENT_TARGET нижче, а не версія образу.
           - target: macos-arm64
-            os: macos-15
+            os: macos-26
             kind: native
           # x86_64 macOS — нативно на Intel-раннері macos-15-intel (останній
           # x86_64-образ GitHub, підтримка до серпня 2027). Раніше збирали через
@@ -200,6 +205,10 @@ jobs:
     env:
       VERSION: ${{ needs.prep.outputs.version }}
       BUILD_SHA: ${{ needs.prep.outputs.sha }}
+      # Без цього clang/ld пишуть у бінарник minos = версія SDK образу: збірка
+      # на macos-26 не запустилась би на macOS 15. 15.0 — те саме, що давали
+      # релізи до 0.3.4 включно (збирались на macos-15). Linux/Windows ігнорують.
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
 
     steps:
       - name: Clone source from GitLab
@@ -471,6 +480,22 @@ jobs:
           codesign --force --options=runtime --sign - "out/${ARTIFACT}"
           codesign --verify --strict --verbose=2 "out/${ARTIFACT}"
           codesign --display --verbose=2 "out/${ARTIFACT}" 2>&1 | head -20
+
+      - name: Check minimum macOS version
+        if: (matrix.kind == 'native' && startsWith(matrix.target, 'macos')) || matrix.kind == 'macos-rosetta'
+        shell: bash
+        env:
+          ARTIFACT: ${{ steps.name.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          # minos з LC_BUILD_VERSION: якщо образ підніметься, а змінна загубиться,
+          # реліз тихо перестав би запускатися на старіших macOS — ловимо тут.
+          minos=$(otool -l "out/${ARTIFACT}" | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')
+          echo "minos=${minos} (expected ${MACOSX_DEPLOYMENT_TARGET})"
+          if [ "${minos}" != "${MACOSX_DEPLOYMENT_TARGET}" ]; then
+            echo "::error::binary minos ${minos} != MACOSX_DEPLOYMENT_TARGET ${MACOSX_DEPLOYMENT_TARGET}"
+            exit 1
+          fi
 
       # ---- Linux static (musl, via docker run on the host) --------------------
       - name: Cache cabal store (linux-static)
